@@ -1,21 +1,14 @@
 #!/usr/bin/env python3
 """
-VPN Gate SSTP 节点检测流水线
-============================
+VPN Gate SSTP 节点检测与优选域名轮换流水线
+==========================================
 流程:
-  1. 获取 VPN Gate 原始节点 (官方 api/iphone CSV, 失败时回退 GitHub 预解析镜像)
+  1. 多源合并获取 VPN Gate 原始节点 (官方 api/iphone CSV + GitHub 预解析镜像合并去重)
   2. 只保留「带 TCP 入口」的中继 = SSTP 可用节点
-     (OpenVPN 配置里 proto tcp + remote <ip> <port>; UDP-only 中继无法走 SSTP/xray 链, 直接丢弃)
-  3. 按 host+port+protocol 去重
-  4. 并发调用已部署的 Cloudflare Worker: GET {WORKER}/check?proxyip=host:port
-     (单节点 HTTP 成功 != 节点可用; 以 Worker 返回 JSON 的 success 字段为准)
-  5. 保留 success=true 的节点, 按国家分组, 生成 public/data.json + public/index.html
-  6. 生成多种订阅与链式代理配置 (chains.txt, hosts.txt, nodes.txt, sub.txt)
-  7. 网页端 (GitHub Pages) 读取 data.json 展示
-
-退出码:
-  0 = 正常完成 (允许部分节点检测失败)
-  1 = 硬性失败 (数据源全挂 / 解析不出 SSTP 节点 / Worker 完全不可达 / 程序异常)
+  3. 按 host:port 与 ip:port 双重去重
+  4. 并发调用 Cloudflare Worker 检测真实可用性 (支持失败自动重试，降低误杀)
+  5. 并发对候选优选域名池做 TCP/TLS 探活，剔除失效域名并按多端口交替排序
+  6. 住宅节点与低延迟节点分配多条不同优选入口轮换，生成完整页面与订阅清单
 """
 
 import base64
@@ -24,6 +17,8 @@ import io
 import json
 import os
 import re
+import socket
+import ssl
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -32,7 +27,7 @@ from urllib.parse import quote
 
 import requests
 
-# 保证日志在任何控制台编码下都能输出 (Windows GBK 控制台不会崩)
+# 保证日志在任何控制台编码下都能输出
 for _stream in (sys.stdout, sys.stderr):
     try:
         _stream.reconfigure(encoding="utf-8", errors="replace")
@@ -40,18 +35,17 @@ for _stream in (sys.stdout, sys.stderr):
         pass
 
 # ---------------------------------------------------------------------------
-# 配置 (均可用环境变量覆盖, 便于本地测试)
+# 配置 (均可用环境变量覆盖)
 # ---------------------------------------------------------------------------
 REPO_DIR = os.path.dirname(os.path.abspath(__file__))
 
 VPNGATE_API = os.environ.get("VPNGATE_API", "http://www.vpngate.net/api/iphone/")
-# 官方接口失败时的回退数据源: 预解析 JSON 镜像 (字段与官方 CSV 同源)
 VPNGATE_MIRROR = os.environ.get(
     "VPNGATE_MIRROR",
     "https://raw.githubusercontent.com/fdciabdul/Vpngate-Scraper-API/main/json/data.json",
 )
 
-# 已部署的 Cloudflare Worker 检测接口 (自动解析容错与路径补全)
+# 已部署的 Cloudflare Worker 检测接口
 RAW_WORKER_URL = os.environ.get("WORKER_CHECK_URL", "").strip().rstrip("/")
 if RAW_WORKER_URL and not RAW_WORKER_URL.endswith("check?proxyip="):
     if "?" in RAW_WORKER_URL:
@@ -61,7 +55,7 @@ if RAW_WORKER_URL and not RAW_WORKER_URL.endswith("check?proxyip="):
 else:
     WORKER_CHECK_URL = RAW_WORKER_URL
 
-# edgetunnel 完整订阅 (vless://) 配置 (统一清洗域名与提取环境变量)
+# edgetunnel 完整订阅 (vless://) 配置
 EDT_UUID = os.environ.get("UUID", "").strip()
 EDT_DOMAIN = (
     os.environ.get("DOMAIN", "")
@@ -72,20 +66,52 @@ EDT_DOMAIN = (
 )
 EDT_FINGERPRINT = os.environ.get("EDT_FINGERPRINT", "chrome")
 
-CONCURRENCY = max(1, int(os.environ.get("CHECK_CONCURRENCY", "32")))   # 与 Worker 网页端一致的并发模型
-CHECK_TIMEOUT = float(os.environ.get("CHECK_TIMEOUT", "90"))          # 单请求客户端超时 (秒)
-MAX_CHECK_NODES = int(os.environ.get("MAX_CHECK_NODES", "0"))         # 0=不限; 本地测试可设小值
-HTTP_TIMEOUT = int(os.environ.get("HTTP_TIMEOUT", "60"))              # 拉取数据源超时
+CONCURRENCY = max(1, int(os.environ.get("CHECK_CONCURRENCY", "20")))
+CHECK_RETRIES = max(0, int(os.environ.get("CHECK_RETRIES", "1")))
+CHECK_TIMEOUT = float(os.environ.get("CHECK_TIMEOUT", "60"))
+MAX_CHECK_NODES = int(os.environ.get("MAX_CHECK_NODES", "0"))
+HTTP_TIMEOUT = int(os.environ.get("HTTP_TIMEOUT", "60"))
+
+# 优选域名轮换扩量策略
+EDGE_PER_NODE = max(1, int(os.environ.get("EDGE_PER_NODE", "2")))         # 优质节点分配几个优选入口
+FAST_LATENCY_MS = int(os.environ.get("FAST_LATENCY_MS", "1500"))          # 低于此延迟视为快节点
+EDGE_PROBE_TIMEOUT = float(os.environ.get("EDGE_PROBE_TIMEOUT", "3.5"))   # 优选域名探活超时(秒)
+EDGE_HOSTS_URL = os.environ.get("EDGE_HOSTS_URL", "").strip()             # 可选: 远程优选域名/IP 列表 URL
+
 PUBLIC_DIR = os.environ.get("PUBLIC_DIR", os.path.join(REPO_DIR, "public"))
 TEMPLATE_HTML = os.path.join(REPO_DIR, "web", "index.html")
 
-# 出口数据中心的关键词启发 (判断"是否住宅 IP"用, 页面标注为估算)
+CHAIN_URL = os.environ.get("CHAIN_URL", "https://jerylihub.github.io/gate/chains.txt")
+HOSTS_URL = os.environ.get("HOSTS_URL", "https://jerylihub.github.io/gate/hosts.txt")
+NODES_URL = os.environ.get("NODES_URL", "https://jerylihub.github.io/gate/nodes.txt")
+SUB_URL = os.environ.get("SUB_URL", "https://jerylihub.github.io/gate/sub.txt")
+
+# 默认优选域名池: 保留原有 22 个 8443 优选域名 + 补充高稳 443 优选域名
+DEFAULT_EDGE_HOSTS = (
+    "bbs.alipansou.com:8443,img.856518.xyz:8443,auto.dolby.dpdns.org:8443,m.iyf.tv:8443,"
+    "openai.com:8443,cf2.996616.xyz:8443,ali.nonull.pp.ua:8443,ahrefs.com:8443,"
+    "hzytjy.cn:8443,vps.cheng2001.top:8443,cf.468123.xyz:8443,fn.130519.xyz:8443,"
+    "www.giannidelprete.it:8443,cdn.7zz.cn:8443,jellyfin.roddy.eu.cc:8443,saas.sin.fan:8443,"
+    "www.wto.org:8443,cf.vvhan.com:8443,www.dbs.com.sg:8443,ikankeji.com:8443,"
+    "tt.78607323.xyz:8443,lt.1930812.xyz:8443,"
+    "www.visa.com.sg:443,www.shopify.com:443,icook.hk:443,www.wto.org:443,"
+    "time.is:443,www.visa.com.tw:443,www.gov.ua:443,cdn.7zz.cn:443,"
+    "saas.sin.fan:443,cf.vvhan.com:443"
+)
+
+EDGE_HOSTS = [
+    h.strip()
+    for h in os.environ.get("EDGE_HOSTS", DEFAULT_EDGE_HOSTS).split(",")
+    if h.strip()
+]
+
+NON_TLS_PORTS = {80, 8080, 8880, 2052, 2082, 2086, 2095}
+
 DATA_CENTER_ORG_KEYWORDS = [
     "GOOGLE", "AMAZON", "AWS", "MICROSOFT", "OVH", "HETZNER", "DIGITALOCEAN",
     "AKAMAI", "CLOUDFLARE", "FASTLY", "RACKSPACE", "EQUINIX", "LINODE", "VULTR",
     "HURRICANE", "TENCENT", "ALIBABA", "ALIYUN", "LEASWEB",
 ]
-# 常见住宅宽带运营商关键词
 RESIDENTIAL_ORG_KEYWORDS = [
     "NTT EAST", "NTT WEST", "NTT COMMUNICATIONS", "NTT BROADBAND", "KDDI", "DOCOMO",
     "SOFTBANK", "AU COMMUNICATIONS", "J:COM", "JCOM", "OCN", "BIGLOBE",
@@ -94,7 +120,6 @@ RESIDENTIAL_ORG_KEYWORDS = [
     "BREEZE", "TIM S.P.A", "LIBERO", "FASTWEB", "FREE FRANCE", "BT OPEN",
 ]
 
-# ISO 国家码 -> 中文名 (edgetunnel 清单展示用; 未收录则回退英文原名)
 COUNTRY_ZH = {
     "JP": "日本", "KR": "韩国", "US": "美国", "CA": "加拿大", "RU": "俄罗斯",
     "RO": "罗马尼亚", "TH": "泰国", "VN": "越南", "DE": "德国", "FR": "法国",
@@ -114,7 +139,7 @@ COUNTRY_ZH = {
 }
 
 # ---------------------------------------------------------------------------
-# 日志 (用户要求的分区格式)
+# 日志
 # ---------------------------------------------------------------------------
 _section = None
 
@@ -129,17 +154,18 @@ def log(section, msg=""):
 
 
 def die(msg):
-    """硬性失败: 明确报错并退出非 0, 绝不允许假成功。"""
     log("FATAL", f"[失败] {msg}")
     sys.exit(1)
 
 
 # ---------------------------------------------------------------------------
-# 第 1 步: 获取 VPN Gate 原始节点
+# 第 1 步: 多源合并获取 VPN Gate 原始节点
 # ---------------------------------------------------------------------------
 def fetch_vpngate():
-    """返回 (rows, source)。rows: [{host, ip, country_long, country_short, config_b64}]
-    官方 API 失败时回退镜像 JSON; 两个都失败 -> 直接 die (exit 1)。"""
+    """同时拉取官方 API 与 GitHub 镜像并合并，任一成功即可继续，全部失败才退出。"""
+    combined = []
+    sources = []
+
     # --- 主源: 官方 CSV ---
     try:
         log("VPN GATE", f"获取官方 API: {VPNGATE_API}")
@@ -152,27 +178,37 @@ def fetch_vpngate():
         rows = parse_csv(resp.text)
         if rows:
             log("VPN GATE", f"主源(官方 API) 获取到 {len(rows)} 个原始节点")
-            return rows, "vpngate.net/api/iphone"
-        raise RuntimeError("官方 API 返回 0 行数据")
+            combined.extend(rows)
+            sources.append("vpngate.net/api/iphone")
+        else:
+            log("VPN GATE", "主源(官方 API) 返回 0 行数据")
     except Exception as exc:
         log("VPN GATE", f"官方 API 获取失败: {exc}")
 
-    # --- 回退源: GitHub 预解析镜像 ---
+    # --- 补充源: GitHub 预解析镜像 (合并以扩大有效节点池) ---
     try:
-        log("VPN GATE", f"回退镜像: {VPNGATE_MIRROR}")
-        resp = requests.get(VPNGATE_MIRROR, timeout=HTTP_TIMEOUT, headers={"User-Agent": "Mozilla/5.0"})
+        log("VPN GATE", f"获取补充镜像: {VPNGATE_MIRROR}")
+        resp = requests.get(
+            VPNGATE_MIRROR,
+            timeout=HTTP_TIMEOUT,
+            headers={"User-Agent": "Mozilla/5.0"},
+        )
         resp.raise_for_status()
         rows = parse_mirror_json(resp.json())
         if rows:
-            log("VPN GATE", f"回退源(镜像) 获取到 {len(rows)} 个原始节点")
-            return rows, "github-mirror"
+            log("VPN GATE", f"补充源(镜像) 获取到 {len(rows)} 个原始节点")
+            combined.extend(rows)
+            sources.append("github-mirror")
     except Exception as exc:
-        log("VPN GATE", f"回退镜像也失败: {exc}")
-    die("VPN Gate 官方 API 与回退镜像均不可用, 数据源完全失败 (不生成空结果, 本次运行判定失败)")
+        log("VPN GATE", f"补充镜像获取失败(忽略继续): {exc}")
+
+    if not combined:
+        die("VPN Gate 官方 API 与回退镜像均不可用, 数据源完全失败")
+
+    return combined, " + ".join(sources)
 
 
 def parse_csv(text):
-    """解析官方 CSV。表头行含 'HostName'; 按列名映射, 列名缺失时用固定位置回退。"""
     lines = [ln for ln in text.splitlines() if ln.strip()]
     header_idx = None
     for i, ln in enumerate(lines):
@@ -184,7 +220,6 @@ def parse_csv(text):
 
     header = lines[header_idx].lstrip("#").split(",")
     data_lines = lines[header_idx + 1:]
-    # 列名映射 (不假设固定位置, 列名变化时自动适配; 全缺失时回退到已知位置)
     idx = {}
     for col in ("hostname", "ip", "countrylong", "countryshort", "openvpn_configdata_base64"):
         for i, h in enumerate(header):
@@ -224,7 +259,6 @@ def parse_csv(text):
 
 
 def parse_mirror_json(data):
-    """解析 GitHub 镜像 JSON"""
     servers = []
     items = data if isinstance(data, list) else [data]
     for item in items:
@@ -249,14 +283,13 @@ def parse_mirror_json(data):
 
 
 # ---------------------------------------------------------------------------
-# 第 2 步: 筛选 SSTP 节点 (只保留带 TCP 入口的中继)
+# 第 2 步: 筛选 SSTP 节点 + 去重
 # ---------------------------------------------------------------------------
 _PROTO_TCP_RE = re.compile(r"^proto\s+(tcp|tcp4|tcp6)\b", re.M)
 _REMOTE_RE = re.compile(r"^remote\s+\S+\s+(\d+)", re.M)
 
 
 def to_sstp_nodes(rows):
-    """把原始行转成 SSTP 节点: 解码 OpenVPN 配置, 仅保留 proto tcp + remote 端口。"""
     nodes = []
     for r in rows:
         cfg = ""
@@ -266,7 +299,7 @@ def to_sstp_nodes(rows):
             except Exception:
                 cfg = ""
         if not _PROTO_TCP_RE.search(cfg):
-            continue  # 无 TCP 入口 -> 不是 SSTP 可用节点, 丢弃
+            continue
         m = _REMOTE_RE.search(cfg)
         if not m:
             continue
@@ -287,23 +320,26 @@ def to_sstp_nodes(rows):
 
 
 def dedupe(nodes):
-    """按 host+port+protocol 去重。"""
-    seen = set()
+    """按 host:port 与 ip:port 双重去重，避免多源合并后重复检测同一台服务器。"""
+    seen_host = set()
+    seen_ip = set()
     out = []
     for n in nodes:
-        key = (n["host"].lower(), n["port"], "sstp")
-        if key in seen:
+        hkey = (n["host"].lower(), n["port"])
+        ikey = (n["ip"], n["port"])
+        if hkey in seen_host or (n["ip"] and ikey in seen_ip):
             continue
-        seen.add(key)
+        seen_host.add(hkey)
+        if n["ip"]:
+            seen_ip.add(ikey)
         out.append(n)
     return out
 
 
 # ---------------------------------------------------------------------------
-# 第 3 步: 并发调用 Cloudflare Worker
+# 第 3 步: 并发调用 Cloudflare Worker (带失败重试)
 # ---------------------------------------------------------------------------
 def classify_network(host, exit_org, is_datacenter=None):
-    """住宅/机房分类"""
     if is_datacenter is True:
         return "datacenter"
     if is_datacenter is False:
@@ -324,13 +360,13 @@ def classify_network(host, exit_org, is_datacenter=None):
     return "unknown"
 
 
-def check_one(node, session):
-    """调用 Worker 检测单节点。"""
+def _check_once(node, session):
     url = WORKER_CHECK_URL + quote(f"{node['host']}:{node['port']}", safe="")
     out = dict(node)
     out["protocol"] = "sstp"
     out["link"] = f"sstp://vpn:vpn@{node['host']}:{node['port']}"
     out["status"] = "failed"
+    out["success"] = False
     out["checked_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     out["exit"] = None
     out["residential"] = "unknown"
@@ -346,7 +382,7 @@ def check_one(node, session):
         out["status"] = "success" if ok else "failed"
         out["latency_ms"] = j.get("responseTime")
         out["colo"] = j.get("colo")
-        out["error"] = (None if ok else (j.get("error") or j.get("message") or "check failed"))
+        out["error"] = None if ok else (j.get("error") or j.get("message") or "check failed")
 
         exit_info = j.get("exit") or {}
         if exit_info:
@@ -373,8 +409,19 @@ def check_one(node, session):
         return out
 
 
+def check_one(node, session):
+    """支持失败重试的单节点检测。"""
+    res = None
+    for attempt in range(CHECK_RETRIES + 1):
+        res = _check_once(node, session)
+        if res.get("success"):
+            return res
+        if attempt < CHECK_RETRIES:
+            time.sleep(1.5)
+    return res
+
+
 def check_all(nodes, session):
-    """并发检测所有节点。"""
     results = []
     with ThreadPoolExecutor(max_workers=CONCURRENCY) as pool:
         futures = [pool.submit(check_one, n, session) for n in nodes]
@@ -384,9 +431,125 @@ def check_all(nodes, session):
 
 
 # ---------------------------------------------------------------------------
-# 第 4 步: 生成网页数据与导出文件
+# 第 4 步: 优选域名池加载 + TCP/TLS 探活 + 多端口交替排序
 # ---------------------------------------------------------------------------
-def build_outputs(results, raw_count, sstp_count, source):
+def parse_host_port(entry, default_port=443):
+    s = entry.strip().split("#")[0].strip()
+    if s.startswith("["):
+        m = re.match(r"^\[([^\]]+)\](?::(\d+))?$", s)
+        if m:
+            return m.group(1), int(m.group(2) or default_port)
+    if ":" in s:
+        h, p = s.rsplit(":", 1)
+        if p.isdigit():
+            return h.strip(), int(p)
+    return s, default_port
+
+
+def load_candidate_edges(session):
+    """合并环境变量、内置列表与可选远程优选列表并去重。"""
+    raw = []
+    _entry = os.environ.get("HOSTS_ENTRY", "").strip()
+    if _entry:
+        raw.extend(e.strip() for e in _entry.split(",") if e.strip())
+    else:
+        raw.extend(EDGE_HOSTS)
+
+    if EDGE_HOSTS_URL:
+        try:
+            r = session.get(EDGE_HOSTS_URL, timeout=15, headers={"User-Agent": "Mozilla/5.0"})
+            r.raise_for_status()
+            for line in r.text.splitlines():
+                line = line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                addr = line.split("#")[0].strip().split()[0].strip()
+                if addr:
+                    h, p = parse_host_port(addr, 443)
+                    raw.append(f"{h}:{p}")
+        except Exception as exc:
+            log("EDGE HOSTS", f"拉取远程优选列表失败(忽略继续): {exc}")
+
+    seen = set()
+    uniq = []
+    for item in raw:
+        h, p = parse_host_port(item, 443)
+        if not h:
+            continue
+        norm = f"[{h}]:{p}" if ":" in h else f"{h}:{p}"
+        key = norm.lower()
+        if key not in seen:
+            seen.add(key)
+            uniq.append(norm)
+    return uniq
+
+
+def probe_one_edge(entry):
+    """对优选域名执行真实 TCP/TLS 握手探活，剔除已失效或被重置的入口。"""
+    host, port = parse_host_port(entry, 443)
+    t0 = time.monotonic()
+    try:
+        with socket.create_connection((host, port), timeout=EDGE_PROBE_TIMEOUT) as sock:
+            sock.settimeout(EDGE_PROBE_TIMEOUT)
+            if port not in NON_TLS_PORTS:
+                ctx = ssl.create_default_context()
+                ctx.check_hostname = False
+                ctx.verify_mode = ssl.CERT_NONE
+                with ctx.wrap_socket(sock, server_hostname=host):
+                    pass
+            ms = int((time.monotonic() - t0) * 1000)
+            return entry, port, True, ms
+    except Exception:
+        return entry, port, False, None
+
+
+def get_alive_edges(session):
+    """并发探活优选域名，并将 443 与 8443/其他端口交替排列以最大化线路多样性。"""
+    candidates = load_candidate_edges(session)
+    if not candidates:
+        fallback = f"{EDT_DOMAIN}:443" if EDT_DOMAIN else "www.wto.org:443"
+        return [fallback], 1
+
+    alive_443 = []
+    alive_other = []
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        for entry, port, ok, ms in pool.map(probe_one_edge, candidates):
+            if ok:
+                if port == 443:
+                    alive_443.append((ms, entry))
+                else:
+                    alive_other.append((ms, entry))
+
+    alive_443.sort(key=lambda x: x[0])
+    alive_other.sort(key=lambda x: x[0])
+
+    # 交替排列 (8443 / 443 / 8443 / 443...)，确保同一优质节点拿到的双入口走不同端口与域名
+    interleaved = []
+    i = j = 0
+    while i < len(alive_other) or j < len(alive_443):
+        if i < len(alive_other):
+            interleaved.append(alive_other[i][1])
+            i += 1
+        if j < len(alive_443):
+            interleaved.append(alive_443[j][1])
+            j += 1
+
+    if not interleaved:
+        log("EDGE HOSTS", "所有候选优选域名探活失败，回退使用原始列表")
+        return candidates, len(candidates)
+
+    log(
+        "EDGE HOSTS",
+        f"优选域名探活完成: 候选 {len(candidates)} -> 可用 {len(interleaved)} "
+        f"(443端口 {len(alive_443)} / 其他端口 {len(alive_other)})",
+    )
+    return interleaved, len(candidates)
+
+
+# ---------------------------------------------------------------------------
+# 第 5 步: 生成网页数据与导出文件
+# ---------------------------------------------------------------------------
+def build_outputs(results, raw_count, sstp_count, source, edge_total, edge_alive):
     available = [r for r in results if r.get("success")]
     countries = {}
     for n in available:
@@ -402,6 +565,8 @@ def build_outputs(results, raw_count, sstp_count, source):
         "countries": len(countries),
         "residential_est": sum(1 for n in available if n["residential"] == "residential"),
         "datacenter_est": sum(1 for n in available if n["residential"] == "datacenter"),
+        "edge_total": edge_total,
+        "edge_alive": edge_alive,
     }
 
     by_country = {}
@@ -423,20 +588,25 @@ def build_outputs(results, raw_count, sstp_count, source):
     return data
 
 
-CHAIN_URL = os.environ.get("CHAIN_URL", "https://jerylihub.github.io/gate/chains.txt")
+def _sorted_country_nodes(grp):
+    return sorted(
+        grp["nodes"],
+        key=lambda n: (
+            0 if n.get("residential") == "residential" else 1,
+            n.get("latency_ms") is None,
+            n.get("latency_ms") or 0,
+            n.get("host") or "",
+        ),
+    )
 
 
 def build_chains_text(data):
-    """生成 edgetunnel 链式代理清单"""
     countries = data["countries"]
     lines = [
         "# VPN Gate SSTP 节点 -> edgetunnel 链式代理清单",
-        f"# 自动更新: {data['generated_at']} (每 30 分钟重新检测)",
+        f"# 自动更新: {data['generated_at']}",
         f"# 固定地址: {CHAIN_URL}",
-        "#",
-        "# 用法: 在 edgetunnel 节点备注里直接粘贴下面任意一行 (名字与指令连写)",
-        "#   例: 日本-住宅-01$sstp://vpn:vpn@vpnxxx.opengw.net:443",
-        "# 名字保持不变, 只有 $sstp:// 后面的地址每 30 分钟自动更换",
+        "# 用法: 在 edgetunnel 节点备注里直接粘贴下面任意一行",
         "# 账号密码固定 vpn:vpn ; 端口必须保留",
         "# ========================================================",
     ]
@@ -447,15 +617,7 @@ def build_chains_text(data):
     for cname, grp in ordered:
         code = str(grp.get("code") or "?").upper()
         zh = COUNTRY_ZH.get(code) or (code if code and code != "?" else cname)
-        nodes = sorted(
-            grp["nodes"],
-            key=lambda n: (
-                0 if n.get("residential") == "residential" else 1,
-                n.get("latency_ms") is None,
-                n.get("latency_ms") or 0,
-                n.get("host") or "",
-            ),
-        )
+        nodes = _sorted_country_nodes(grp)
         lines.append("")
         lines.append(
             f"# ---- {zh} {code} · {grp['count']} 节点 (住宅 {grp['residential']} / 机房 {grp['datacenter']}) ----"
@@ -469,43 +631,21 @@ def build_chains_text(data):
     return "\n".join(lines) + "\n"
 
 
-EDGE_HOSTS = [
-    h.strip()
-    for h in os.environ.get(
-        "EDGE_HOSTS",
-        "bbs.alipansou.com:8443,img.856518.xyz:8443,auto.dolby.dpdns.org:8443,m.iyf.tv:8443,openai.com:8443,cf2.996616.xyz:8443,"
-        "ali.nonull.pp.ua:8443,ahrefs.com:8443,hzytjy.cn:8443,vps.cheng2001.top:8443,cf.468123.xyz:8443,fn.130519.xyz:8443,"
-        "www.giannidelprete.it:8443,cdn.7zz.cn:8443,jellyfin.roddy.eu.cc:8443,saas.sin.fan:8443,www.wto.org:8443,cf.vvhan.com:8443,"
-        "www.dbs.com.sg:8443,ikankeji.com:8443,tt.78607323.xyz:8443,lt.1930812.xyz:8443",
-    ).split(",")
-    if h.strip()
-]
-
-HOSTS_URL = os.environ.get("HOSTS_URL", "https://jerylihub.github.io/gate/hosts.txt")
-NODES_URL = os.environ.get("NODES_URL", "https://jerylihub.github.io/gate/nodes.txt")
-
-
-def build_hosts_text(data):
-    """生成可直接粘贴到 edgetunnel 后台「自定义优选IP」框的清单。"""
+def build_hosts_text(data, alive_edges):
+    """生成优选入口轮换清单: 住宅/低延迟出口分配多优选入口互为备份，普通机房分配单入口。"""
     countries = data["countries"]
-    _entry = os.environ.get("HOSTS_ENTRY", "").strip()
-    fallback_domain = f"{EDT_DOMAIN}:443" if EDT_DOMAIN else "example.com:443"
-    edge = [e.strip() for e in _entry.split(",") if e.strip()] or EDGE_HOSTS or [fallback_domain]
-    if not edge:
-        edge = ["example.com:443"]
+    edge = alive_edges or ["www.wto.org:443"]
 
     lines = [
-        "# edgetunnel「自定义优选IP」清单 (整段复制, 追加到后台现有内容后面)",
-        f"# 自动更新: {data['generated_at']} (每 30 分钟重新检测)",
+        "# edgetunnel「自定义优选IP」清单 (已对优选域名探活并按多端口轮换分配)",
+        f"# 自动更新: {data['generated_at']}",
         f"# 固定地址: {HOSTS_URL}",
-        "# 每行 = 入口地址#名字$sstp://vpn:vpn@节点:端口",
-        "# 入口用 22 个实测可用优选域名循环分配",
-        "# 名字 = 国家-住宅/机房-编号, 直接区分住宅与机房",
-        "# 名字固定; 只有 $sstp:// 后面的节点地址每 30 分钟自动更换",
-        "# 账号密码固定 vpn:vpn ; 节点端口必须保留",
+        f"# 可用优选入口: {len(edge)} 个 | 优质节点入口倍数: x{EDGE_PER_NODE}",
+        "# 每行 = 优选入口:端口#名字$sstp://vpn:vpn@节点:端口",
         "# ========================================================",
     ]
     idx = 0
+    exported_count = 0
     ordered = sorted(
         countries.items(),
         key=lambda kv: (-int(kv[1].get("count") or 0), str(kv[1].get("code") or kv[0])),
@@ -513,37 +653,33 @@ def build_hosts_text(data):
     for cname, grp in ordered:
         code = str(grp.get("code") or "?").upper()
         zh = COUNTRY_ZH.get(code) or (code if code and code != "?" else cname)
-        nodes = sorted(
-            grp["nodes"],
-            key=lambda n: (
-                0 if n.get("residential") == "residential" else 1,
-                n.get("latency_ms") is None,
-                n.get("latency_ms") or 0,
-                n.get("host") or "",
-            ),
-        )
+        nodes = _sorted_country_nodes(grp)
         lines.append("")
         lines.append(
-            f"# ---- {zh} {code} · {grp['count']} 节点 (住宅 {grp['residential']} / 机房 {grp['datacenter']}) ----"
+            f"# ---- {zh} {code} · {grp['count']} 出口 (住宅 {grp['residential']} / 机房 {grp['datacenter']}) ----"
         )
         res_nodes = [n for n in nodes if n.get("residential") == "residential"]
         dc_nodes = [n for n in nodes if n.get("residential") != "residential"]
-        for i, n in enumerate(res_nodes, 1):
-            entry = edge[idx % len(edge)]
-            idx += 1
-            lines.append(f"{entry}#{zh}-住宅-{i:02d}$sstp://vpn:vpn@{n['host']}:{n['port']}")
-        for i, n in enumerate(dc_nodes, 1):
-            entry = edge[idx % len(edge)]
-            idx += 1
-            lines.append(f"{entry}#{zh}-机房-{i:02d}$sstp://vpn:vpn@{n['host']}:{n['port']}")
+
+        for kind, group_nodes in (("住宅", res_nodes), ("机房", dc_nodes)):
+            for i, n in enumerate(group_nodes, 1):
+                is_fast = n.get("latency_ms") is not None and n["latency_ms"] <= FAST_LATENCY_MS
+                copies = EDGE_PER_NODE if (kind == "住宅" or is_fast) else 1
+                copies = min(copies, len(edge))
+                for k in range(1, copies + 1):
+                    entry = edge[idx % len(edge)]
+                    idx += 1
+                    exported_count += 1
+                    suffix = f"-线{k}" if copies > 1 else ""
+                    lines.append(
+                        f"{entry}#{zh}-{kind}-{i:02d}{suffix}$sstp://vpn:vpn@{n['host']}:{n['port']}"
+                    )
+
+    data["stats"]["exported_nodes"] = exported_count
     return "\n".join(lines) + "\n"
 
 
-SUB_URL = os.environ.get("SUB_URL", "https://jerylihub.github.io/gate/sub.txt")
-
-
 def _b64_secret_encode(plaintext, secret):
-    """复刻 edgetunnel 的 base64SecretEncode"""
     data = plaintext.encode("utf-8")
     if not secret:
         return base64.b64encode(data).decode("ascii")
@@ -555,7 +691,6 @@ def _b64_secret_encode(plaintext, secret):
 
 
 def _socks5_account(address, default_port=80):
-    """复刻 edgetunnel 的 获取SOCKS5账号"""
     address = re.sub(r"^(socks5|http|https|turn|sstp)://", "", address.strip(), flags=re.I).split("#")[0].strip()
     at = address.rfind("@")
     auth, hostpart = (address[:at], address[at + 1:]) if at != -1 else ("", address)
@@ -578,18 +713,19 @@ def _socks5_account(address, default_port=80):
     return {"username": username, "password": password, "hostname": hostname, "port": port}
 
 
-def build_sub_text(data):
-    """生成 edgetunnel 完整 vless:// 订阅 (链式代理编码在 path)"""
+def build_sub_text(data, alive_edges):
+    """生成 edgetunnel 完整 vless:// 订阅，并同步轮换活跃优选域名作为连接入口。"""
     countries = data["countries"]
+    edge = alive_edges or ([f"{EDT_DOMAIN}:443"] if EDT_DOMAIN else ["www.wto.org:443"])
+
     lines = [
         "# edgetunnel 完整订阅 (vless://) —— 填进后台「订阅链接」URL",
-        f"# 自动更新: {data['generated_at']} (每 30 分钟重新检测)",
+        f"# 自动更新: {data['generated_at']}",
         f"# 固定地址: {SUB_URL}",
-        f"# 节点域名: {EDT_DOMAIN} (传输 ws / TLS / fingerprint {EDT_FINGERPRINT})",
-        "# 名字固定; $sstp:// 链式代理(编码在 path)每 30 分钟自动更换",
-        "# 账号密码固定 vpn:vpn ; 节点端口已编码进 path",
+        f"# 节点伪装域名: {EDT_DOMAIN} (ws / TLS / fp={EDT_FINGERPRINT})",
         "# ========================================================",
     ]
+    idx = 0
     ordered = sorted(
         countries.items(),
         key=lambda kv: (-int(kv[1].get("count") or 0), str(kv[1].get("code") or kv[0])),
@@ -597,33 +733,35 @@ def build_sub_text(data):
     for cname, grp in ordered:
         code = str(grp.get("code") or "?").upper()
         zh = COUNTRY_ZH.get(code) or (code if code and code != "?" else cname)
-        nodes = sorted(
-            grp["nodes"],
-            key=lambda n: (
-                0 if n.get("residential") == "residential" else 1,
-                n.get("latency_ms") is None,
-                n.get("latency_ms") or 0,
-                n.get("host") or "",
-            ),
-        )
+        nodes = _sorted_country_nodes(grp)
         for i, n in enumerate(nodes, 1):
-            name = f"{zh}-{i:02d}"
+            is_fast = n.get("latency_ms") is not None and n["latency_ms"] <= FAST_LATENCY_MS
+            copies = EDGE_PER_NODE if (n.get("residential") == "residential" or is_fast) else 1
+            copies = min(copies, len(edge))
+
             chain = {"type": "sstp", **_socks5_account(f"vpn:vpn@{n['host']}:{n['port']}", 443)}
             chain_json = json.dumps(chain, separators=(",", ":"))
             enc = _b64_secret_encode(chain_json, EDT_UUID)
             path = quote("/video/" + enc, safe="")
-            # [修饰修复] 修复 alpn 后的 # 分隔符，使其符合标准 vless URL 格式
-            link = (
-                f"vless://{EDT_UUID}@{EDT_DOMAIN}:443?security=tls&type=ws"
-                f"&host={EDT_DOMAIN}&fp={EDT_FINGERPRINT}&sni={EDT_DOMAIN}"
-                f"&path={path}&encryption=none#{quote(name, safe='')}"
-            )
-            lines.append(link)
+
+            for k in range(1, copies + 1):
+                entry = edge[idx % len(edge)]
+                idx += 1
+                eh, ep = parse_host_port(entry, 443)
+                conn_host = f"[{eh}]" if ":" in eh else eh
+                suffix = f"-线{k}" if copies > 1 else ""
+                name = f"{zh}-{i:02d}{suffix}"
+                link = (
+                    f"vless://{EDT_UUID}@{conn_host}:{ep}?security=tls&type=ws"
+                    f"&host={EDT_DOMAIN}&fp={EDT_FINGERPRINT}&sni={EDT_DOMAIN}"
+                    f"&path={path}&encryption=none#{quote(name, safe='')}"
+                )
+                lines.append(link)
     return "\n".join(lines) + "\n"
 
 
 def get_default_html_template():
-    """定义现代化响应式 HTML 备用模板（在 web/index.html 不存在时自动启用）"""
+    """现代化响应式 HTML 备用模板（已修复 JS 模板字符串转义问题）"""
     return """<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -654,15 +792,13 @@ def get_default_html_template():
       <span class="badge bg-success px-3 py-2 fs-6" id="source-tag">状态: 节点加载中</span>
     </div>
 
-    <!-- 统计指标 -->
     <div class="row g-3 mb-4" id="stats-row">
-      <div class="col-md-3"><div class="card p-3 stat-card"><div class="text-secondary small">原始节点总量</div><div class="fs-3 fw-bold text-light" id="stat-raw">-</div></div></div>
-      <div class="col-md-3"><div class="card p-3 stat-card"><div class="text-secondary small">SSTP(TCP)解析数</div><div class="fs-3 fw-bold text-info" id="stat-sstp">-</div></div></div>
-      <div class="col-md-3"><div class="card p-3 stat-card"><div class="text-secondary small">检测可用节点</div><div class="fs-3 fw-bold text-success" id="stat-success">-</div></div></div>
-      <div class="col-md-3"><div class="card p-3 stat-card"><div class="text-secondary small">覆盖国家/地区</div><div class="fs-3 fw-bold text-warning" id="stat-countries">-</div></div></div>
+      <div class="col-md-3"><div class="card p-3 stat-card"><div class="text-secondary small">SSTP(TCP)去重数</div><div class="fs-3 fw-bold text-info" id="stat-sstp">-</div></div></div>
+      <div class="col-md-3"><div class="card p-3 stat-card"><div class="text-secondary small">可用 SSTP 出口</div><div class="fs-3 fw-bold text-success" id="stat-success">-</div></div></div>
+      <div class="col-md-3"><div class="card p-3 stat-card"><div class="text-secondary small">轮换后导出节点</div><div class="fs-3 fw-bold text-light" id="stat-exported">-</div></div></div>
+      <div class="col-md-3"><div class="card p-3 stat-card"><div class="text-secondary small">活跃优选域名</div><div class="fs-3 fw-bold text-warning" id="stat-edges">-</div></div></div>
     </div>
 
-    <!-- 快捷下载链接 -->
     <div class="card p-3 mb-4">
       <h5 class="card-title fs-6 text-secondary mb-3">订阅与配置文件速取</h5>
       <div class="d-flex flex-wrap gap-2">
@@ -674,7 +810,6 @@ def get_default_html_template():
       </div>
     </div>
 
-    <!-- 节点列表 -->
     <div class="card p-3">
       <h5 class="card-title fs-6 text-secondary mb-3">按国家分组节点明细</h5>
       <div id="countries-list">
@@ -689,17 +824,17 @@ def get_default_html_template():
       .then(data => {
         document.getElementById('gen-time').textContent = '自动更新时间: ' + data.generated_at;
         document.getElementById('source-tag').textContent = '数据源: ' + data.source;
-        
+
         const s = data.stats || {};
-        document.getElementById('stat-raw').textContent = s.raw_nodes || 0;
-        document.getElementById('stat-sstp').textContent = s.sstp_nodes || 0;
+        document.getElementById('stat-sstp').textContent = s.checked || s.sstp_nodes || 0;
         document.getElementById('stat-success').textContent = s.success || 0;
-        document.getElementById('stat-countries').textContent = s.countries || 0;
+        document.getElementById('stat-exported').textContent = s.exported_nodes || s.success || 0;
+        document.getElementById('stat-edges').textContent = (s.edge_alive || 0) + ' / ' + (s.edge_total || 0);
 
         const container = document.getElementById('countries-list');
         container.innerHTML = '';
 
-        if(!data.countries || Object.keys(data.countries).length === 0) {
+        if (!data.countries || Object.keys(data.countries).length === 0) {
           container.innerHTML = '<div class="alert alert-warning">暂无有效可用节点</div>';
           return;
         }
@@ -709,10 +844,10 @@ def get_default_html_template():
           section.className = 'mb-4';
           section.innerHTML = `
             <div class="d-flex align-items-center gap-2 mb-2">
-              <h6 class="mb-0 fw-bold text-info">\${cname} (\${grp.code})</h6>
-              <span class="badge bg-secondary">\${grp.count} 个节点</span>
-              <span class="badge badge-res">住宅 \${grp.residential}</span>
-              <span class="badge badge-dc">机房 \${grp.datacenter}</span>
+              <h6 class="mb-0 fw-bold text-info">${cname} (${grp.code})</h6>
+              <span class="badge bg-secondary">${grp.count} 个出口</span>
+              <span class="badge badge-res">住宅 ${grp.residential}</span>
+              <span class="badge badge-dc">机房 ${grp.datacenter}</span>
             </div>
             <div class="table-responsive">
               <table class="table table-custom align-middle">
@@ -726,18 +861,18 @@ def get_default_html_template():
                   </tr>
                 </thead>
                 <tbody>
-                  \${grp.nodes.map(n => `
+                  ${grp.nodes.map(n => `
                     <tr>
-                      <td class="font-monospace">\${n.host}</td>
-                      <td><span class="badge bg-dark">\${n.port}</span></td>
+                      <td class="font-monospace">${n.host}</td>
+                      <td><span class="badge bg-dark">${n.port}</span></td>
                       <td>
-                        <span class="badge \${n.residential === 'residential' ? 'badge-res' : 'badge-dc'}">
-                          \${n.residential === 'residential' ? '住宅 IP' : '机房 IP'}
+                        <span class="badge ${n.residential === 'residential' ? 'badge-res' : 'badge-dc'}">
+                          ${n.residential === 'residential' ? '住宅 IP' : '机房 IP'}
                         </span>
                       </td>
-                      <td>\${n.latency_ms ? n.latency_ms + ' ms' : '-'}</td>
+                      <td>${n.latency_ms ? n.latency_ms + ' ms' : '-'}</td>
                       <td>
-                        <button class="btn btn-sm btn-copy py-0 px-2" onclick="navigator.clipboard.writeText('\${n.link}')">复制</button>
+                        <button class="btn btn-sm btn-copy py-0 px-2" onclick="navigator.clipboard.writeText('${n.link}')">复制</button>
                       </td>
                     </tr>
                   `).join('')}
@@ -749,7 +884,7 @@ def get_default_html_template():
         }
       })
       .catch(e => {
-        document.getElementById('countries-list').innerHTML = `<div class="alert alert-danger">数据解析失败: \${e}</div>`;
+        document.getElementById('countries-list').innerHTML = `<div class="alert alert-danger">数据解析失败: ${e}</div>`;
       });
   </script>
 </body>
@@ -757,44 +892,42 @@ def get_default_html_template():
 """
 
 
-def write_outputs(data):
+def write_outputs(data, alive_edges):
     os.makedirs(PUBLIC_DIR, exist_ok=True)
+
+    # 先构建 hosts.txt，以便把 exported_nodes 统计写进 data.json
+    hosts_text = build_hosts_text(data, alive_edges)
+
     data_path = os.path.join(PUBLIC_DIR, "data.json")
     with open(data_path, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=1)
 
-    # 固定网页: 优先使用 web/index.html 模板，不存在时使用嵌入的现代化 Dashboard 模板
     html_path = os.path.join(PUBLIC_DIR, "index.html")
     if os.path.exists(TEMPLATE_HTML):
         with open(TEMPLATE_HTML, "r", encoding="utf-8") as f:
             html = f.read()
     else:
         html = get_default_html_template()
-
     with open(html_path, "w", encoding="utf-8") as f:
         f.write(html)
 
-    # edgetunnel 链式代理清单
     chains_path = os.path.join(PUBLIC_DIR, "chains.txt")
     with open(chains_path, "w", encoding="utf-8") as f:
         f.write(build_chains_text(data))
 
-    # 优选 IP 列表
     hosts_path = os.path.join(PUBLIC_DIR, "hosts.txt")
     with open(hosts_path, "w", encoding="utf-8") as f:
-        f.write(build_hosts_text(data))
+        f.write(hosts_text)
 
-    # 纯节点版 (无注释)
     nodes_path = os.path.join(PUBLIC_DIR, "nodes.txt")
-    nodes_lines = [ln for ln in build_hosts_text(data).split("\n") if ln and not ln.startswith("#")]
+    nodes_lines = [ln for ln in hosts_text.split("\n") if ln and not ln.startswith("#")]
     with open(nodes_path, "w", encoding="utf-8") as f:
         f.write("\n".join(nodes_lines) + ("\n" if nodes_lines else ""))
 
-    # 完整 vless:// 订阅
     sub_path = os.path.join(PUBLIC_DIR, "sub.txt")
     with open(sub_path, "w", encoding="utf-8") as f:
-        f.write(build_sub_text(data))
-        
+        f.write(build_sub_text(data, alive_edges))
+
     return data_path, html_path, chains_path, hosts_path, nodes_path, sub_path
 
 
@@ -804,28 +937,31 @@ def write_outputs(data):
 def main():
     session = requests.Session()
 
-    # 1) 数据源
+    # 1) 多源合并获取节点
     rows, source = fetch_vpngate()
     raw_count = len(rows)
     if raw_count == 0:
-        die("VPN Gate 返回 0 个原始节点 (数据源异常, 不允许生成空结果)")
+        die("VPN Gate 返回 0 个原始节点 (数据源异常)")
 
     # 2) SSTP 筛选 + 去重
     sstp_nodes = to_sstp_nodes(rows)
     sstp_count = len(sstp_nodes)
     if sstp_count == 0:
-        die(f"从 {raw_count} 个原始节点中没有解析出任何 SSTP(TCP) 节点 — 数据格式可能已变化, 需要人工适配")
+        die(f"从 {raw_count} 个原始节点中没有解析出任何 SSTP(TCP) 节点")
     uniq = dedupe(sstp_nodes)
 
     if MAX_CHECK_NODES > 0:
         uniq = uniq[:MAX_CHECK_NODES]
 
-    log("VPN GATE", f"获取原始节点: {raw_count}")
+    log("VPN GATE", f"合并原始节点: {raw_count}")
     log("VPN GATE", f"SSTP 节点: {sstp_count}")
-    log("VPN GATE", f"去重后: {len(uniq)}")
+    log("VPN GATE", f"双重去重后: {len(uniq)}")
 
-    # 3) 并发检测
-    log("CLOUDFLARE WORKER", f"提交检测: {len(uniq)} (并发 {CONCURRENCY}, 单请求超时 {CHECK_TIMEOUT}s)")
+    # 3) Worker 并发检测 (含重试)
+    log(
+        "CLOUDFLARE WORKER",
+        f"提交检测: {len(uniq)} (并发 {CONCURRENCY}, 重试 {CHECK_RETRIES}, 超时 {CHECK_TIMEOUT}s)",
+    )
     t0 = time.time()
     results = check_all(uniq, session)
     elapsed = time.time() - t0
@@ -835,27 +971,32 @@ def main():
     worker_errors = [r for r in failed if r.get("worker_error")]
 
     log("CLOUDFLARE WORKER", f"检测成功: {len(success)}")
-    log("CLOUDFLARE WORKER", f"检测失败: {len(failed)}" + (f" (其中 Worker 异常 {len(worker_errors)})" if worker_errors else ""))
+    log(
+        "CLOUDFLARE WORKER",
+        f"检测失败: {len(failed)}" + (f" (其中 Worker 异常 {len(worker_errors)})" if worker_errors else ""),
+    )
     log("CLOUDFLARE WORKER", f"耗时: {elapsed:.1f}s")
 
-    # 硬性失败: Worker 完全不可达
     if uniq and not success and len(worker_errors) == len(uniq):
-        die("Worker 全部请求异常, 检测服务不可用 — 本次运行判定失败 (不生成空结果)")
+        die("Worker 全部请求异常, 检测服务不可用")
 
-    # 4) 结果 + 网页输出
-    data = build_outputs(results, raw_count, sstp_count, source)
-    log("RESULT", f"可用节点: {len(success)}")
+    # 4) 优选域名探活与排序
+    alive_edges, edge_total = get_alive_edges(session)
+
+    # 5) 组装数据与写入文件
+    data = build_outputs(results, raw_count, sstp_count, source, edge_total, len(alive_edges))
+    data_path, html_path, chains_path, hosts_path, nodes_path, sub_path = write_outputs(data, alive_edges)
+
+    log("RESULT", f"可用 SSTP 出口: {len(success)}")
+    log("RESULT", f"轮换后导出节点: {data['stats'].get('exported_nodes', len(success))}")
     log("RESULT", f"国家数量: {data['stats']['countries']}")
-
-    data_path, html_path, chains_path, hosts_path, nodes_path, sub_path = write_outputs(data)
     log("WEBSITE", f"生成 {os.path.relpath(data_path, REPO_DIR)}")
     log("WEBSITE", f"生成 {os.path.relpath(html_path, REPO_DIR)}")
     log("WEBSITE", f"生成 {os.path.relpath(chains_path, REPO_DIR)}")
     log("WEBSITE", f"生成 {os.path.relpath(hosts_path, REPO_DIR)}")
     log("WEBSITE", f"生成 {os.path.relpath(nodes_path, REPO_DIR)}")
     log("WEBSITE", f"生成 {os.path.relpath(sub_path, REPO_DIR)}")
-    log("USAGE", f"自动轮换: 把 {NODES_URL} 填入 edgetunnel 后台「自定义优选IP」框 (一次配置, 之后每 30 分钟自动更新)")
-    log("WEBSITE", "完成 (GitHub Pages 部署由 workflow 执行)")
+    log("USAGE", f"自动轮换地址: {NODES_URL}")
 
 
 if __name__ == "__main__":
