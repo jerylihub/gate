@@ -1,9 +1,9 @@
 name: VPN Gate Node Check
 
 on:
-  # 定时检测: 默认每24小时一次。改成每 60 分钟: cron: "0 * * * *"
+  # 定时检测: 每 2 小时一次 (如需每 1 小时可改为 "0 * * * *")
   schedule:
-    - cron: "0 0 * * *"
+    - cron: "0 */2 * * *"
   workflow_dispatch:
 
 permissions:
@@ -34,10 +34,16 @@ jobs:
       - name: Get VPN Gate nodes + check via Cloudflare Worker + build page
         run: python vpngate.py
         env:
-          # ✅ 已修正环境变量名称，匹配 vpngate.py 中的 os.environ["WORKER_CHECK_URL"]
           WORKER_CHECK_URL: ${{ secrets.CHECK_WORKER_URL }}
-          CHECK_CONCURRENCY: "32"
-          CHECK_TIMEOUT: "90"
+          # 并发降到 20 并开启 1 次失败重试，减少 Worker 限流误杀
+          CHECK_CONCURRENCY: "20"
+          CHECK_RETRIES: "1"
+          CHECK_TIMEOUT: "60"
+          # 优质节点(住宅或低延迟)每个分配 2 个不同优选域名轮换
+          EDGE_PER_NODE: "2"
+          FAST_LATENCY_MS: "1500"
+          # 可选: 如果需要从远程 URL 额外拉取优选域名/IP 列表，可填入链接
+          # EDGE_HOSTS_URL: "https://example.com/cf-ips.txt"
 
       - name: Ensure GitHub Pages is enabled (one-time auto setup)
         run: |
@@ -64,7 +70,17 @@ jobs:
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3
         with:
-          path: 'public'
+          path: "public"
+
+  deploy:
+    needs: check
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Wait for artifact index sync
+        run: sleep 10
 
       - name: Deploy to GitHub Pages
         id: deployment
